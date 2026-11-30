@@ -580,6 +580,211 @@ function openMapDownloadModal() {
   }
 }
 
+function parseGpxTextToSentieroObject(fileName, gpxText) {
+  if (!gpxText || typeof gpxText !== 'string') return null;
+
+  const trkptRegex = /<(?:trkpt|rtept)\s+lat=["']([^"']+)["']\s+lon=["']([^"']+)["'][^>]*>(?:[\s\S]*?<ele>([^<]+)<\/ele>)?(?:[\s\S]*?<time>([^<]+)<\/time>)?/gi;
+  const wptRegex = /<wpt\s+lat=["']([^"']+)["']\s+lon=["']([^"']+)["'][^>]*>([\s\S]*?)<\/wpt>/gi;
+
+  const points = [];
+  let match;
+
+  while ((match = trkptRegex.exec(gpxText)) !== null) {
+    const lat = parseFloat(match[1]);
+    const lon = parseFloat(match[2]);
+    const ele = match[3] ? parseFloat(match[3]) : 0;
+    const time = match[4] ? match[4].trim() : '';
+
+    if (Number.isFinite(lat) && Number.isFinite(lon)) {
+      points.push({ Lat: lat, Lon: lon, Ele: ele, Time: time });
+    }
+  }
+
+  const waypoints = [];
+  while ((match = wptRegex.exec(gpxText)) !== null) {
+    const lat = parseFloat(match[1]);
+    const lon = parseFloat(match[2]);
+    const inner = match[3] || '';
+
+    const nameMatch = /<(?:name|title)>([^<]+)<\/(?:name|title)>/i.exec(inner);
+    const descMatch = /<(?:desc|cmt|comment)>([^<]+)<\/(?:desc|cmt|comment)>/i.exec(inner);
+    const eleMatch = /<ele>([^<]+)<\/ele>/i.exec(inner);
+
+    const name = nameMatch ? nameMatch[1].trim() : 'Waypoint';
+    const desc = descMatch ? descMatch[1].trim() : '';
+    const ele = eleMatch ? parseFloat(eleMatch[1]) : 0;
+
+    if (Number.isFinite(lat) && Number.isFinite(lon)) {
+      waypoints.push({
+        uuid: String(Date.now() + Math.random()),
+        NomePOI: name,
+        DescrPOI: desc,
+        Lat: lat,
+        Lon: lon,
+        Ele: ele,
+        Time: new Date().toISOString()
+      });
+    }
+  }
+
+  if (points.length < 2 && waypoints.length === 0) {
+    return null;
+  }
+
+  let totalDistM = 0;
+  let totalAscM = 0;
+  let totalDiscM = 0;
+
+  for (let i = 1; i < points.length; i++) {
+    const p1 = points[i - 1], p2 = points[i];
+    const R = 6371000;
+    const dLat = (p2.Lat - p1.Lat) * Math.PI / 180;
+    const dLon = (p2.Lon - p1.Lon) * Math.PI / 180;
+    const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+              Math.cos(p1.Lat * Math.PI / 180) * Math.cos(p2.Lat * Math.PI / 180) *
+              Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    totalDistM += R * c;
+
+    const diffEle = p2.Ele - p1.Ele;
+    if (diffEle > 0) totalAscM += diffEle;
+    else if (diffEle < 0) totalDiscM += Math.abs(diffEle);
+  }
+
+  const uuid = String(Date.now() + Math.random());
+  const trackName = path.basename(fileName).replace(/\.gpx$/i, '').replace(/\.xml$/i, '') || 'Traccia GPX';
+  const nowIso = new Date().toISOString().replace('T', ' ').split('.')[0];
+
+  return {
+    uuid,
+    Nome: trackName,
+    Descrizione: `Importato da GPX (${path.basename(fileName)})`,
+    Lunghezza: Math.round(totalDistM),
+    Dislivello: Math.round(totalAscM),
+    Discesa: Math.round(totalDiscM),
+    DataOra: nowIso,
+    DataFine: nowIso,
+    lastUpdate: Date.now(),
+    punti: points,
+    pois: waypoints
+  };
+}
+
+async function importGpxToDatabase() {
+  const targetWin = win || BrowserWindow.getAllWindows()[0];
+  if (!targetWin) return;
+
+  const choice = await dialog.showMessageBox(targetWin, {
+    type: 'question',
+    buttons: ['Seleziona File GPX…', 'Seleziona Cartella GPX…', 'Annulla'],
+    defaultId: 0,
+    cancelId: 2,
+    title: 'Importa GPX nel Database',
+    message: 'Scegli la modalità di importazione:',
+    detail: 'Puoi selezionare uno o più file .gpx singoli, oppure un’intera cartella contenente file GPX.'
+  });
+
+  if (choice.response === 2) return;
+
+  let result;
+  if (choice.response === 0) {
+    // Seleziona uno o più file GPX singoli (i file .gpx sono ben visibili e selezionabili!)
+    result = await dialog.showOpenDialog(targetWin, {
+      title: 'Seleziona uno o più file GPX da importare nel Database',
+      filters: [{ name: 'File GPX (*.gpx, *.xml)', extensions: ['gpx', 'xml'] }],
+      properties: ['openFile', 'multiSelections']
+    });
+  } else {
+    // Seleziona un’intera cartella contenente file GPX
+    result = await dialog.showOpenDialog(targetWin, {
+      title: 'Seleziona la cartella contenente file GPX',
+      properties: ['openDirectory']
+    });
+  }
+
+  if (result.canceled || !result.filePaths.length) return;
+
+  const gpxFiles = [];
+
+  function collectGpxFiles(targetPath) {
+    try {
+      const stat = fs.statSync(targetPath);
+      if (stat.isDirectory()) {
+        const entries = fs.readdirSync(targetPath);
+        for (const entry of entries) {
+          collectGpxFiles(path.join(targetPath, entry));
+        }
+      } else if (stat.isFile() && /\.gpx$/i.test(targetPath)) {
+        gpxFiles.push(targetPath);
+      }
+    } catch (err) {
+      console.warn('[GPX Import] Errore lettura percorso:', targetPath, err.message);
+    }
+  }
+
+  for (const p of result.filePaths) {
+    collectGpxFiles(p);
+  }
+
+  if (gpxFiles.length === 0) {
+    dialog.showMessageBox(targetWin, {
+      type: 'warning',
+      title: 'Nessun file GPX trovato',
+      message: 'Nessun file con estensione .gpx trovato nei percorsi selezionati.'
+    });
+    return;
+  }
+
+  console.log(`[GPX Import] Trovati ${gpxFiles.length} file GPX da verificare ed importare nel Database...`);
+
+  const sentieriImportati = [];
+  let errCount = 0;
+
+  for (const file of gpxFiles) {
+    try {
+      const gpxText = fs.readFileSync(file, 'utf8');
+      const obj = parseGpxTextToSentieroObject(file, gpxText);
+      if (obj) {
+        sentieriImportati.push(obj);
+      } else {
+        errCount++;
+      }
+    } catch (errFile) {
+      console.error(`[GPX Import] Errore lettura file ${file}:`, errFile.message);
+      errCount++;
+    }
+  }
+
+  if (sentieriImportati.length === 0) {
+    dialog.showMessageBox(targetWin, {
+      type: 'error',
+      title: 'Importazione Fallita',
+      message: 'Nessuno dei file GPX selezionati contiene una traccia o waypoint validi.'
+    });
+    return;
+  }
+
+  // Salvataggio atomico dei percorsi nel database SQLite locale
+  const stats = salvaDatiAndroidNelDb(sentieriImportati);
+
+  console.log(`[GPX Import] Salvati nel DB: ${stats.countSentieri} percorsi, ${stats.countPunti} punti, ${stats.countPois} waypoint.`);
+
+  dialog.showMessageBox(targetWin, {
+    type: 'info',
+    title: 'Importazione GPX Completata',
+    message: `Importazione completata con successo!\n\n` +
+             `• Percorsi salvati nel DB: ${stats.countSentieri}\n` +
+             `• Punti GPS inseriti: ${stats.countPunti}\n` +
+             `• Waypoint inseriti: ${stats.countPois}` +
+             (errCount > 0 ? `\n• File ignorati o non validi: ${errCount}` : '')
+  });
+
+  // Ricarica la finestra web per mostrare subito i nuovi percorsi nella sidebar
+  if (targetWin.webContents) {
+    targetWin.webContents.reloadIgnoringCache();
+  }
+}
+
 function buildMenu() {
   const template = [
     {
@@ -588,6 +793,7 @@ function buildMenu() {
         { label: 'Apri database…', accelerator: 'CmdOrCtrl+O', click: () => askOpenDb() },
         { type: 'separator' },
         { label: 'Apri traccia GPX…', accelerator: 'CmdOrCtrl+G', click: () => loadLocalGpx() },
+        { label: 'Importa GPX nel Database…', accelerator: 'CmdOrCtrl+I', click: () => importGpxToDatabase() },
         { type: 'separator' },
         { label: 'Cartella mappe (MbTiles)…', click: () => chooseFolder('tilesDir', 'Cartella con i file .mbtiles') },
         { label: 'Apre mappa (MbTiles)…', click: () => loadLocalMbtiles() },
