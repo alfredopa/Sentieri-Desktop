@@ -21,6 +21,7 @@ const API_ROUTES = {
   '/foto.php': 'foto',
   '/foto-file.php': 'fotoFile',
   '/voce-file.php': 'voceFile',
+  '/delete-route.php': 'deleteRoute',
 };
 
 function sendJson(res, status, body, req) {

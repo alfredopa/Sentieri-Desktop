@@ -5,6 +5,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 contextBridge.exposeInMainWorld('desktop', {
   openDatabaseDialog: () => ipcRenderer.invoke('open-db-dialog'),
   openDatabasePath: (file) => ipcRenderer.invoke('open-db-path', file),
+  deleteRouteFromDb: (routeId) => ipcRenderer.invoke('delete-route-from-db', { routeId }),
   pathForFile: (file) => webUtils.getPathForFile(file),
 
   // Ricezione file MBTiles dal menu o dialog

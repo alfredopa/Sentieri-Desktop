@@ -135,7 +135,7 @@ html,body{
 
 .route-item{
   display:flex;
-  align-items:flex-start;
+  align-items:center;
   gap: 9px;
   padding: 11px 12px;
   border-radius: var(--radius);
@@ -147,6 +147,26 @@ html,body{
 .route-item.selected{
   background: var(--forest-dim);
   border-left-color: var(--track-color, var(--contour-dim));
+}
+
+.route-delete-btn {
+  background: none;
+  border: none;
+  color: #ff5252;
+  font-size: 15px;
+  cursor: pointer;
+  padding: 4px 6px;
+  margin-left: auto;
+  opacity: 0.85;
+  transition: opacity 0.2s, transform 0.15s;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.route-delete-btn:hover {
+  opacity: 1;
+  color: #ff7979;
+  background: rgba(255, 82, 82, 0.25);
+  transform: scale(1.2);
 }
 
 .route-item .swatch{

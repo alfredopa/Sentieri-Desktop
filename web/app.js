@@ -114,21 +114,45 @@ map.on("load", () => {
 // ---------------------------------------------------------------------------
 // Caricamento mappe MBTiles selezionate dal menu Electron
 // ---------------------------------------------------------------------------
-function loadMbtilesFileOnMap(filePath) {
-  if (!map || !filePath) return;
+let lastLoadedMbtilesPath = null;
+let lastLoadedMbtilesTime = 0;
+
+function loadMbtilesFileOnMap(data) {
+  if (!map || !data) return;
+  const filePath = typeof data === "string" ? data : data.filePath;
+  const metadata = (typeof data === "object" && data.metadata) ? data.metadata : {};
+  if (!filePath) return;
+
+  const now = Date.now();
+  if (filePath === lastLoadedMbtilesPath && (now - lastLoadedMbtilesTime) < 500) {
+    return;
+  }
+  lastLoadedMbtilesPath = filePath;
+  lastLoadedMbtilesTime = now;
+
   const fileName = filePath.split(/[/\\]/).pop();
   const sourceId = "custom-mbtiles-source";
   const layerId = "custom-mbtiles-layer";
 
   try {
+    // Disattiva il layer di base di default in modo che la mappa di sfondo non sia visibile sotto la mappa MBTiles caricata
+    if (map.getLayer("base")) {
+      map.setLayoutProperty("base", "visibility", "none");
+    }
+
     if (map.getLayer(layerId)) map.removeLayer(layerId);
     if (map.getSource(sourceId)) map.removeSource(sourceId);
 
     const cacheBuster = Date.now();
+    const minZoom = metadata.minzoom ? parseInt(metadata.minzoom, 10) : 0;
+    const maxZoom = metadata.maxzoom ? parseInt(metadata.maxzoom, 10) : 22;
+
     map.addSource(sourceId, {
       type: "raster",
       tiles: [`mbtiles://${encodeURIComponent(filePath)}/{z}/{x}/{y}?t=${cacheBuster}`],
-      tileSize: 256
+      tileSize: 256,
+      minzoom: Number.isNaN(minZoom) ? 0 : minZoom,
+      maxzoom: Number.isNaN(maxZoom) ? 22 : maxZoom
     });
 
     const beforeLayer = map.getLayer("active-routes-line") ? "active-routes-line" : undefined;
@@ -139,10 +163,24 @@ function loadMbtilesFileOnMap(filePath) {
       paint: { "raster-opacity": 1.0 }
     }, beforeLayer);
 
+    // Centra e adatta la vista sui limiti geografici della mappa MBTiles se disponibili
+    if (metadata.bounds) {
+      const parts = metadata.bounds.split(",").map(v => parseFloat(v.trim()));
+      if (parts.length === 4 && !parts.some(Number.isNaN)) {
+        map.fitBounds([[parts[0], parts[1]], [parts[2], parts[3]]], { padding: 40 });
+      }
+    } else if (metadata.center) {
+      const parts = metadata.center.split(",").map(v => parseFloat(v.trim()));
+      if (parts.length >= 2 && !parts.slice(0, 2).some(Number.isNaN)) {
+        const zoom = (parts.length >= 3 && !Number.isNaN(parts[2])) ? parts[2] : 13;
+        map.flyTo({ center: [parts[0], parts[1]], zoom });
+      }
+    }
+
     map.triggerRepaint();
 
     showToast(`Mappa caricata: ${fileName}`);
-    console.log(`[Map] Mappa MBTiles caricata con successo da: ${filePath}`);
+    console.log(`[Map] Mappa MBTiles caricata con successo da: ${filePath}`, metadata);
   } catch (err) {
     console.error("[Map] Errore durante il caricamento della mappa MBTiles:", err);
     showToast(`Errore mappa: ${err.message}`, true);
@@ -461,6 +499,11 @@ function switchMapStyle(id) {
 
   clearAreaSearch(); // il rettangolo/markers non sopravvivono a un cambio stile
 
+  const sourceId = "custom-mbtiles-source";
+  const layerId = "custom-mbtiles-layer";
+  if (map.getLayer(layerId)) map.removeLayer(layerId);
+  if (map.getSource(sourceId)) map.removeSource(sourceId);
+
   currentStyleId = id;
   saveStyleId(id);
   map.once("style.load", () => {
@@ -605,6 +648,39 @@ async function init() {
 // List rendering
 // ---------------------------------------------------------------------------
 
+async function confirmAndDeleteRouteFromDb(r) {
+  if (!r || !r.id) return;
+  const confirmed = confirm(`Sei sicuro di voler eliminare definitivamente il percorso "${r.name}" dal Database?\n\nQuesta operazione cancellerà la traccia, i punti GPS ed i waypoint associati dal database.`);
+  if (!confirmed) return;
+
+  try {
+    // Se la traccia è attiva sulla mappa, rimuovila prima
+    removeRoute(r.id);
+
+    let res;
+    if (window.desktop && typeof window.desktop.deleteRouteFromDb === "function") {
+      res = await window.desktop.deleteRouteFromDb(r.id);
+    } else {
+      const fetchRes = await fetch(`${cfg.API_BASE}/delete-route.php?id=${r.id}`);
+      res = await fetchRes.json();
+    }
+
+    if (res && (res.ok || !res.error)) {
+      showToast(`Percorso "${r.name}" eliminato definitivamente dal Database.`);
+
+      // Aggiorna le liste locali ed il contatore
+      state.routes = state.routes.filter(item => item.id !== r.id);
+      state.currentList = state.currentList.filter(item => item.id !== r.id);
+      renderList(state.currentList);
+    } else {
+      showToast(`Errore eliminazione: ${res.error || "Impossibile eliminare"}`, true);
+    }
+  } catch (err) {
+    console.error("[DB Delete] Errore cancellazione percorso:", err);
+    showToast(`Errore cancellazione: ${err.message}`, true);
+  }
+}
+
 function renderList(routes) {
   state.currentList = routes;
   els.count.textContent = `${routes.length} percors${routes.length === 1 ? "o" : "i"}`;
@@ -630,9 +706,16 @@ function renderList(routes) {
         <span class="name">${escapeHtml(r.name)}</span>
         <span class="meta">${formatDate(r.date)} · ${formatKm(r.distance_km)} · ${formatDuration(r.duration_min)}</span>
       </span>
+      <button class="route-delete-btn" title="Elimina percorso dal Database" aria-label="Elimina dal DB">🗑</button>
     `;
 
-    item.addEventListener("click", () => toggleRoute(r.id));
+    item.querySelector(".item-text")?.addEventListener("click", () => toggleRoute(r.id));
+    item.querySelector(".swatch")?.addEventListener("click", () => toggleRoute(r.id));
+    item.querySelector(".route-delete-btn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      confirmAndDeleteRouteFromDb(r);
+    });
+
     frag.appendChild(item);
   }
 

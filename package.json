@@ -51,6 +51,14 @@
         }
       ]
     },
+	"linux": {
+      "target": [
+        "AppImage",
+        "deb",
+        "rpm"
+      ],
+      "category": "Utility"
+    },
     "nsis": {
       "oneClick": false,
       "perMachine": false,

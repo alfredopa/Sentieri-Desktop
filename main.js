@@ -114,7 +114,7 @@ async function scansionaReteSubnet(healthPath = '/api/v1/info', port = 8080) {
               const data = await res.json().catch(() => null);
               if (data && data.app === 'Sentieri') {
                 console.log(`[Sync] Smartphone trovato via scansione IP diretta: http://${targetIp}:${port}`);
-                return { name: 'Smartphone Android', ip: targetIp, port, baseUrl: `http://${targetIp}:${port}` };
+                return { name: 'Smartphone Android', ip: targetIp, port, baseUrl: `http://${targetIp}:${port}`, info: data };
               }
             }
             return null;
@@ -134,8 +134,7 @@ async function trovaEVerificaAndroid(timeoutMs = 5000, healthPath = '/api/v1/inf
   try {
     const devScan = await scansionaReteSubnet(healthPath, 8080);
     if (devScan) {
-      const info = await verificaConnessioneDispositivo(devScan.baseUrl, healthPath);
-      return { ...devScan, info };
+      return devScan;
     }
   } catch (errScan) {
     console.warn('[Sync] Scansione IP veloce fallita, proseguo con mDNS:', errScan.message);
@@ -548,9 +547,12 @@ async function loadLocalMbtiles() {
   activeMbtilesFilePath = filePath;
   console.log(`[MBTiles] Mappa attiva impostata su: ${filePath}`);
 
+  clearMbtilesCache();
+  const metadata = getMbtilesMetadata(filePath);
+
   if (targetWin.webContents) {
-    targetWin.webContents.send('mbtiles:load-file', filePath);
-    targetWin.webContents.send('mbtiles:load', filePath);
+    targetWin.webContents.send('mbtiles:load-file', { filePath, metadata });
+    targetWin.webContents.send('mbtiles:load', { filePath, metadata });
   }
 }
 
@@ -606,12 +608,12 @@ function parseGpxTextToSentieroObject(fileName, gpxText) {
     const lon = parseFloat(match[2]);
     const inner = match[3] || '';
 
-    const nameMatch = /<(?:name|title)>([^<]+)<\/(?:name|title)>/i.exec(inner);
-    const descMatch = /<(?:desc|cmt|comment)>([^<]+)<\/(?:desc|cmt|comment)>/i.exec(inner);
+    const nameMatch = /<(?:name|title)>(?:<!\[CDATA\[([\s\S]*?)\]\]>|([^<]+))<\/(?:name|title)>/i.exec(inner);
+    const descMatch = /<(?:desc|cmt|comment)>(?:<!\[CDATA\[([\s\S]*?)\]\]>|([^<]+))<\/(?:desc|cmt|comment)>/i.exec(inner);
     const eleMatch = /<ele>([^<]+)<\/ele>/i.exec(inner);
 
-    const name = nameMatch ? nameMatch[1].trim() : 'Waypoint';
-    const desc = descMatch ? descMatch[1].trim() : '';
+    const name = nameMatch ? (nameMatch[1] || nameMatch[2] || '').trim() : 'Waypoint';
+    const desc = descMatch ? (descMatch[1] || descMatch[2] || '').trim() : '';
     const ele = eleMatch ? parseFloat(eleMatch[1]) : 0;
 
     if (Number.isFinite(lat) && Number.isFinite(lon)) {
@@ -651,19 +653,58 @@ function parseGpxTextToSentieroObject(fileName, gpxText) {
     else if (diffEle < 0) totalDiscM += Math.abs(diffEle);
   }
 
+  // Estrazione del nome della traccia con supporto CDATA
+  let extractedTrackName = '';
+
+  // 1. Cerca <trk> ... <name> ... </name>
+  const trkNameMatch = /<trk[^>]*>[\s\S]*?<name>(?:<!\[CDATA\[([\s\S]*?)\]\]>|([^<]+))<\/name>/i.exec(gpxText);
+  if (trkNameMatch) {
+    extractedTrackName = (trkNameMatch[1] || trkNameMatch[2] || '').trim();
+  }
+
+  // 2. Se non presente in <trk>, cerca in <metadata> ... <name> ... </name>
+  if (!extractedTrackName) {
+    const metaNameMatch = /<metadata[^>]*>[\s\S]*?<name>(?:<!\[CDATA\[([\s\S]*?)\]\]>|([^<]+))<\/name>/i.exec(gpxText);
+    if (metaNameMatch) {
+      extractedTrackName = (metaNameMatch[1] || metaNameMatch[2] || '').trim();
+    }
+  }
+
+  // 3. Cerca eventuale tag <name> generico
+  if (!extractedTrackName) {
+    const genNameMatch = /<name>(?:<!\[CDATA\[([\s\S]*?)\]\]>|([^<]+))<\/name>/i.exec(gpxText);
+    if (genNameMatch) {
+      extractedTrackName = (genNameMatch[1] || genNameMatch[2] || '').trim();
+    }
+  }
+
+  const fallbackFileName = path.basename(fileName).replace(/\.gpx$/i, '').replace(/\.xml$/i, '').trim();
+  const finalTrackName = extractedTrackName || fallbackFileName || 'Traccia GPX';
+
+  // Estrazione della data/ora dal primo punto del percorso, dai metadata o fallback all'ora corrente
+  const firstPointTime = (points.find(p => p.Time && p.Time.trim().length > 0) || {}).Time || '';
+  const metaTimeMatch = /<metadata[^>]*>[\s\S]*?<time>([^<]+)<\/time>/i.exec(gpxText);
+  const metaTime = metaTimeMatch ? metaTimeMatch[1].trim() : '';
+  const genTimeMatch = /<time>([^<]+)<\/time>/i.exec(gpxText);
+  const genTime = genTimeMatch ? genTimeMatch[1].trim() : '';
+
+  const nowIso = new Date().toISOString();
+  const trackDataOra = (firstPointTime || metaTime || genTime || nowIso).trim();
+
+  // Estrazione ora fine dal punto finale (se disponibile)
+  const lastPointTime = ([...points].reverse().find(p => p.Time && p.Time.trim().length > 0) || {}).Time || trackDataOra;
+
   const uuid = String(Date.now() + Math.random());
-  const trackName = path.basename(fileName).replace(/\.gpx$/i, '').replace(/\.xml$/i, '') || 'Traccia GPX';
-  const nowIso = new Date().toISOString().replace('T', ' ').split('.')[0];
 
   return {
     uuid,
-    Nome: trackName,
+    Nome: finalTrackName,
     Descrizione: `Importato da GPX (${path.basename(fileName)})`,
     Lunghezza: Math.round(totalDistM),
     Dislivello: Math.round(totalAscM),
     Discesa: Math.round(totalDiscM),
-    DataOra: nowIso,
-    DataFine: nowIso,
+    DataOra: trackDataOra,
+    DataFine: lastPointTime,
     lastUpdate: Date.now(),
     punti: points,
     pois: waypoints
@@ -853,6 +894,66 @@ function dbFromArgv(argv) {
 }
 
 const mbtilesCache = new Map();
+
+function clearMbtilesCache() {
+  for (const mdb of mbtilesCache.values()) {
+    try { mdb.close(); } catch {}
+  }
+  mbtilesCache.clear();
+}
+
+function getMbtilesMetadata(filePath) {
+  try {
+    const mdb = getMbtilesDb(filePath);
+    if (!mdb) return {};
+    const meta = {};
+    try {
+      const rows = mdb.prepare('SELECT name, value FROM metadata').all();
+      for (const r of rows) {
+        if (r.name && r.value) meta[String(r.name).toLowerCase()] = String(r.value);
+      }
+    } catch {}
+
+    if (!meta.minzoom || !meta.maxzoom) {
+      try {
+        const zRow = mdb.prepare('SELECT MIN(zoom_level) as minz, MAX(zoom_level) as maxz FROM tiles').get();
+        if (zRow) {
+          if (!meta.minzoom && zRow.minz !== null) meta.minzoom = String(zRow.minz);
+          if (!meta.maxzoom && zRow.maxz !== null) meta.maxzoom = String(zRow.maxz);
+        }
+      } catch {}
+    }
+
+    if (!meta.bounds && meta.maxzoom) {
+      try {
+        const z = parseInt(meta.maxzoom, 10);
+        const bRow = mdb.prepare('SELECT MIN(tile_column) as minx, MAX(tile_column) as maxx, MIN(tile_row) as miny, MAX(tile_row) as maxy FROM tiles WHERE zoom_level = ?').get(z);
+        if (bRow && bRow.minx !== null) {
+          const tile2lon = (x, zoom) => (x / Math.pow(2, zoom)) * 360 - 180;
+          const tile2lat = (y, zoom) => {
+            const n = Math.PI - (2 * Math.PI * y) / Math.pow(2, zoom);
+            return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+          };
+          const nTiles = Math.pow(2, z);
+          const minY_xyz = nTiles - 1 - bRow.maxy;
+          const maxY_xyz = nTiles - 1 - bRow.miny;
+
+          const minLon = tile2lon(bRow.minx, z);
+          const maxLon = tile2lon(bRow.maxx + 1, z);
+          const minLat = tile2lat(maxY_xyz + 1, z);
+          const maxLat = tile2lat(minY_xyz, z);
+          meta.bounds = `${minLon.toFixed(6)},${minLat.toFixed(6)},${maxLon.toFixed(6)},${maxLat.toFixed(6)}`;
+        }
+      } catch {}
+    }
+
+    return meta;
+  } catch (err) {
+    console.warn('[MBTiles] Errore lettura metadata:', err.message);
+    return {};
+  }
+}
+
 function getMbtilesDb(targetPath) {
   if (!targetPath) return null;
   let fullPath = targetPath;
@@ -906,6 +1007,65 @@ if (!app.requestSingleInstanceLock()) {
     // Handler IPC esistenti
     ipcMain.handle('open-db-dialog', () => askOpenDb());
     ipcMain.handle('open-db-path', (_e, file) => openDatabasePath(file));
+
+    function eliminaSentieroDalDb(routeId) {
+      const activeDbPath = currentSrc || path.join(app.getPath('userData'), 'sentieri-local.db');
+      if (!fs.existsSync(activeDbPath)) {
+        throw new Error('Database non trovato');
+      }
+
+      const writeDb = new DatabaseSync(activeDbPath);
+      try {
+        const poiCols = new Set(writeDb.prepare('PRAGMA table_info("PoiDB")').all().map(c => c.name.toLowerCase()));
+        const trackCols = new Set(writeDb.prepare('PRAGMA table_info("Track")').all().map(c => c.name.toLowerCase()));
+        const fotoCols = new Set(writeDb.prepare('PRAGMA table_info("FotoPoi")').all().map(c => c.name.toLowerCase()));
+        const sentieriCols = new Set(writeDb.prepare('PRAGMA table_info("Sentieri")').all().map(c => c.name.toLowerCase()));
+
+        const hasSentieriUuid = sentieriCols.has('uuid');
+        const uuidRow = hasSentieriUuid ? writeDb.prepare('SELECT uuid FROM Sentieri WHERE id = ?').get(routeId) : null;
+        const uuid = uuidRow ? uuidRow.uuid : null;
+
+        writeDb.exec('BEGIN TRANSACTION');
+        try {
+          writeDb.prepare('DELETE FROM Sentieri WHERE id = ?').run(routeId);
+          writeDb.prepare('DELETE FROM Track WHERE Trackid = ?').run(routeId);
+          writeDb.prepare('DELETE FROM PoiDB WHERE Trackid = ?').run(routeId);
+          writeDb.prepare('DELETE FROM FotoPoi WHERE Trackid = ?').run(routeId);
+
+          if (uuid) {
+            if (trackCols.has('trackuuid')) try { writeDb.prepare('DELETE FROM Track WHERE trackUuid = ?').run(uuid); } catch {}
+            if (poiCols.has('trackuuid')) try { writeDb.prepare('DELETE FROM PoiDB WHERE trackUuid = ?').run(uuid); } catch {}
+            if (fotoCols.has('trackuuid')) try { writeDb.prepare('DELETE FROM FotoPoi WHERE trackUuid = ?').run(uuid); } catch {}
+          }
+
+          writeDb.exec('COMMIT');
+          console.log(`[DB Delete] Percorso id=${routeId} (uuid=${uuid}) eliminato con successo dal file DB.`);
+        } catch (errTx) {
+          try { writeDb.exec('ROLLBACK'); } catch {}
+          throw errTx;
+        }
+      } finally {
+        writeDb.close();
+      }
+    }
+
+    ipcMain.handle('delete-route-from-db', async (_e, { routeId } = {}) => {
+      try {
+        if (!routeId) return { ok: false, error: 'ID percorso non valido' };
+
+        eliminaSentieroDalDb(routeId);
+
+        // Riapre il database per aggiornare l'istanza da lavoro
+        if (currentSrc && fs.existsSync(currentSrc)) {
+          openDatabasePath(currentSrc);
+        }
+
+        return { ok: true, deletedId: routeId };
+      } catch (err) {
+        console.error('[DB Delete] Errore cancellazione percorso:', err.message);
+        return { ok: false, error: err.message };
+      }
+    });
 
     // ---- Gestione Token Cifrato NAS e Download Mappe ----
     function saveNasToken(token) {
@@ -1076,39 +1236,33 @@ if (!app.requestSingleInstanceLock()) {
         let localMap = new Map();
         let localKeySet = new Set();
         let localSentieriList = [];
+        let poiLatCol = 'Lat', poiLonCol = 'Lon';
+        let trackLatCol = 'Lat', trackLonCol = 'Lon';
+        let checkDb = null;
 
         const activeDbPath = currentSrc || path.join(app.getPath('userData'), 'sentieri-local.db');
 
         if (fs.existsSync(activeDbPath)) {
           try {
-            const checkDb = new DatabaseSync(activeDbPath, { readOnly: true });
-            try {
-              const poiCols = new Set(checkDb.prepare('PRAGMA table_info("PoiDB")').all().map(c => c.name.toLowerCase()));
-              const poiLatCol = poiCols.has('latit') ? 'Latit' : 'Lat';
-              const poiLonCol = poiCols.has('longit') ? 'Longit' : 'Lon';
-              const trackCols = new Set(checkDb.prepare('PRAGMA table_info("Track")').all().map(c => c.name.toLowerCase()));
-              const trackLatCol = trackCols.has('latit') ? 'Latit' : 'Lat';
-              const trackLonCol = trackCols.has('longit') ? 'Longit' : 'Lon';
+            checkDb = new DatabaseSync(activeDbPath, { readOnly: true });
+            const poiCols = new Set(checkDb.prepare('PRAGMA table_info("PoiDB")').all().map(c => c.name.toLowerCase()));
+            if (poiCols.has('latit')) poiLatCol = 'Latit';
+            if (poiCols.has('longit')) poiLonCol = 'Longit';
+            const trackCols = new Set(checkDb.prepare('PRAGMA table_info("Track")').all().map(c => c.name.toLowerCase()));
+            if (trackCols.has('latit')) trackLatCol = 'Latit';
+            if (trackCols.has('longit')) trackLonCol = 'Longit';
 
-              localSentieriList = checkDb.prepare(`
-                SELECT id, uuid, Nome, Descrizione, Lunghezza, Dislivello, Discesa, HrMed, HrMax,
-                       DataOra, TempMedia, TempMax, TempMin, DataFine, TempoTot, TempoInMov, MediaVel, lastUpdate
-                FROM Sentieri
-              `).all();
+            localSentieriList = checkDb.prepare(`
+              SELECT id, uuid, Nome, Descrizione, Lunghezza, Dislivello, Discesa, HrMed, HrMax,
+                     DataOra, TempMedia, TempMax, TempMin, DataFine, TempoTot, TempoInMov, MediaVel, lastUpdate
+              FROM Sentieri
+            `).all();
 
-              localSentieriList.forEach(r => {
-                if (r.uuid) localMap.set(r.uuid, r.lastUpdate || 0);
-                const key = `${(r.Nome || '').trim().toLowerCase()}|${(r.DataOra || '').trim()}`;
-                if (key !== '|') localKeySet.add(key);
-
-                // Carica punti e POI per eventuale invio (push) ad Android
-                r.punti = checkDb.prepare(`SELECT "${trackLonCol}" AS Lon, "${trackLatCol}" AS Lat, Ele, Time, batteryPercent, cadence, assistLevel, power, heartRate FROM Track WHERE Trackid = ? OR trackUuid = ? ORDER BY Time`).all(r.id, r.uuid || '');
-                r.pois = checkDb.prepare(`SELECT uuid, trackUuid, "${poiLatCol}" AS Lat, "${poiLonCol}" AS Lon, Ele, NomePOI, DescrPOI, Time, UriPath, lastUpdate FROM PoiDB WHERE Trackid = ? OR trackUuid = ? ORDER BY Time`).all(r.id, r.uuid || '');
-              });
-
-            } finally {
-              checkDb.close();
-            }
+            localSentieriList.forEach(r => {
+              if (r.uuid) localMap.set(r.uuid, r.lastUpdate || 0);
+              const key = `${(r.Nome || '').trim().toLowerCase()}|${(r.DataOra || '').trim()}`;
+              if (key !== '|') localKeySet.add(key);
+            });
           } catch (errDb) {
             console.warn('[Sync] Impossibile leggere indice locale per sync bidirezionale:', errDb.message);
           }
@@ -1142,57 +1296,73 @@ if (!app.requestSingleInstanceLock()) {
 
         console.log(`[Sync Bidirezionale] Da scaricare da Android: ${sentieriDaAggiornare.length}. Da inviare ad Android: ${sentieriDaInviareAdAndroid.length}`);
 
-        // C. INVIO PERCORSI (PC -> ANDROID)
+        // C. INVIO PERCORSI (PC -> ANDROID) - 1 PERCORSO ALLA VOLTA per evitare payload JSON grandi
         let inviatiAdAndroidCount = 0;
         if (sentieriDaInviareAdAndroid.length > 0) {
-          console.log(`[Sync Push] Invio di ${sentieriDaInviareAdAndroid.length} sentieri al dispositivo Android...`);
-          try {
-            const payloadPush = {
-              sentieri: sentieriDaInviareAdAndroid.map(s => ({
-                id: s.id,
-                uuid: s.uuid,
-                Nome: s.Nome,
-                Descrizione: s.Descrizione,
-                Lunghezza: s.Lunghezza,
-                Dislivello: s.Dislivello,
-                Discesa: s.Discesa,
-                HrMed: s.HrMed,
-                HrMax: s.HrMax,
-                DataOra: s.DataOra,
-                TempMedia: s.TempMedia,
-                TempMax: s.TempMax,
-                TempMin: s.TempMin,
-                DataFine: s.DataFine,
-                TempoTot: s.TempoTot,
-                TempoInMov: s.TempoInMov,
-                MediaVel: s.MediaVel,
-                lastUpdate: s.lastUpdate,
-                punti: (s.punti || []).map(p => ({
-                  Lat: p.Lat, Lon: p.Lon, Ele: p.Ele, Time: p.Time,
-                  batteryPercent: p.batteryPercent, cadence: p.cadence, assistLevel: p.assistLevel, power: p.power, heartRate: p.heartRate
-                })),
-                pois: (s.pois || []).map(poi => ({
-                  uuid: poi.uuid, trackUuid: poi.trackUuid || s.uuid,
-                  Lat: poi.Lat, Lon: poi.Lon, Ele: poi.Ele,
-                  NomePOI: poi.NomePOI, DescrPOI: poi.DescrPOI, Time: poi.Time, UriPath: poi.UriPath,
-                  lastUpdate: poi.lastUpdate
-                }))
-              }))
-            };
+          console.log(`[Sync Push] Invio di ${sentieriDaInviareAdAndroid.length} sentieri al dispositivo Android (1 alla volta)...`);
+          const stmtTrack = checkDb ? checkDb.prepare(`SELECT "${trackLonCol}" AS Lon, "${trackLatCol}" AS Lat, Ele, Time, batteryPercent, cadence, assistLevel, power, heartRate FROM Track WHERE Trackid = ? OR trackUuid = ? ORDER BY Time`) : null;
+          const stmtPoi = checkDb ? checkDb.prepare(`SELECT uuid, trackUuid, "${poiLatCol}" AS Lat, "${poiLonCol}" AS Lon, Ele, NomePOI, DescrPOI, Time, UriPath, lastUpdate FROM PoiDB WHERE Trackid = ? OR trackUuid = ? ORDER BY Time`) : null;
 
-            const resPush = await fetch(`${targetUrl}/api/v1/sync`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(payloadPush)
-            });
-            if (resPush.ok) {
-              const resPushJson = await resPush.json();
-              inviatiAdAndroidCount = resPushJson.importedSentieri || sentieriDaInviareAdAndroid.length;
-              console.log(`[Sync Push] Inviati con successo ad Android: ${inviatiAdAndroidCount} sentieri.`);
+          for (let i = 0; i < sentieriDaInviareAdAndroid.length; i++) {
+            const s = sentieriDaInviareAdAndroid[i];
+            const punti = stmtTrack ? stmtTrack.all(s.id, s.uuid || '') : [];
+            const pois = stmtPoi ? stmtPoi.all(s.id, s.uuid || '') : [];
+
+            try {
+              const payloadPush = {
+                sentieri: [{
+                  id: s.id,
+                  uuid: s.uuid,
+                  Nome: s.Nome,
+                  Descrizione: s.Descrizione,
+                  Lunghezza: s.Lunghezza,
+                  Dislivello: s.Dislivello,
+                  Discesa: s.Discesa,
+                  HrMed: s.HrMed,
+                  HrMax: s.HrMax,
+                  DataOra: s.DataOra,
+                  TempMedia: s.TempMedia,
+                  TempMax: s.TempMax,
+                  TempMin: s.TempMin,
+                  DataFine: s.DataFine,
+                  TempoTot: s.TempoTot,
+                  TempoInMov: s.TempoInMov,
+                  MediaVel: s.MediaVel,
+                  lastUpdate: s.lastUpdate,
+                  punti: (punti || []).map(p => ({
+                    Lat: p.Lat, Lon: p.Lon, Ele: p.Ele, Time: p.Time,
+                    batteryPercent: p.batteryPercent, cadence: p.cadence, assistLevel: p.assistLevel, power: p.power, heartRate: p.heartRate
+                  })),
+                  pois: (pois || []).map(poi => ({
+                    uuid: poi.uuid, trackUuid: poi.trackUuid || s.uuid,
+                    Lat: poi.Lat, Lon: poi.Lon, Ele: poi.Ele,
+                    NomePOI: poi.NomePOI, DescrPOI: poi.DescrPOI, Time: poi.Time, UriPath: poi.UriPath,
+                    lastUpdate: poi.lastUpdate
+                  }))
+                }]
+              };
+
+              const resPush = await fetch(`${targetUrl}/api/v1/sync`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payloadPush)
+              });
+              if (resPush.ok) {
+                const resPushJson = await resPush.json();
+                const imported = resPushJson.importedSentieri ?? 1;
+                inviatiAdAndroidCount += imported;
+                console.log(`[Sync Push] (${i + 1}/${sentieriDaInviareAdAndroid.length}) Inviato con successo: "${s.Nome || s.id}"`);
+              } else {
+                console.error(`[Sync Push] Errore HTTP ${resPush.status} durante l'invio del percorso ${i + 1}/${sentieriDaInviareAdAndroid.length}`);
+              }
+            } catch (errPush) {
+              console.error(`[Sync Push] Errore invio percorso ${i + 1}/${sentieriDaInviareAdAndroid.length}:`, errPush.message);
             }
-          } catch (errPush) {
-            console.error('[Sync Push] Errore invio percorsi ad Android:', errPush.message);
           }
+        }
+
+        if (checkDb) {
+          try { checkDb.close(); } catch {}
         }
 
         if (sentieriDaAggiornare.length === 0 && inviatiAdAndroidCount === 0) {
@@ -1350,15 +1520,25 @@ if (!app.requestSingleInstanceLock()) {
           targetUrl = device.baseUrl;
         }
 
-        const res = await fetch(`${targetUrl}/api/v1/sync`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        if (!res.ok) throw new Error(`Errore risposta sync: HTTP ${res.status}`);
-        const result = await res.json();
+        const sentieriList = payload?.sentieri || [];
+        if (!sentieriList.length) return { ok: true, result: { importedSentieri: 0 } };
 
-        return { ok: true, result };
+        const BATCH_SIZE = 5;
+        let totalImported = 0;
+        for (let i = 0; i < sentieriList.length; i += BATCH_SIZE) {
+          const batch = sentieriList.slice(i, i + BATCH_SIZE);
+          const batchPayload = { ...payload, sentieri: batch };
+          const res = await fetch(`${targetUrl}/api/v1/sync`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(batchPayload),
+          });
+          if (!res.ok) throw new Error(`Errore risposta sync: HTTP ${res.status}`);
+          const result = await res.json();
+          totalImported += (result.importedSentieri ?? batch.length);
+        }
+
+        return { ok: true, result: { importedSentieri: totalImported } };
       } catch (err) {
         return { ok: false, error: err.message };
       }
@@ -1386,38 +1566,48 @@ if (!app.requestSingleInstanceLock()) {
     port = await server.listenLocal(PREFERRED_PORT);
 
     protocol.handle('mbtiles', (request) => {
-      const textHeaders = { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' };
       try {
-        const url = new URL(request.url);
-        let fileRef = decodeURIComponent(url.hostname || url.host || '');
+        let raw = request.url.replace(/^mbtiles:\/\//i, '').split('?')[0];
+        const parts = raw.split('/').filter(Boolean);
 
-        let fullPath = activeMbtilesFilePath;
-        if (!fullPath || !fs.existsSync(fullPath)) {
-          if (path.isAbsolute(fileRef) && fs.existsSync(fileRef)) {
-            fullPath = fileRef;
-          } else {
-            fullPath = path.join(tilesDir(), fileRef);
-          }
+        if (parts.length < 3) {
+          return new Response(null, { status: 400 });
         }
 
-        const parts = url.pathname.replace(/^\/+/, '').split('/');
-        const z = parseInt(parts[0], 10);
-        const x = parseInt(parts[1], 10);
-        const y = parseInt(parts[2], 10);
+        const yStr = parts.pop();
+        const xStr = parts.pop();
+        const zStr = parts.pop();
 
-        if (!fs.existsSync(fullPath)) {
-          console.error('[MBTiles Protocol] File non trovato:', fullPath);
-          return new Response(`FILE MBTILES NON TROVATO.\nPercorso cercato: ${fullPath}`, { status: 200, headers: textHeaders });
+        const z = parseInt(zStr, 10);
+        const x = parseInt(xStr, 10);
+        const y = parseInt(yStr, 10);
+
+        if (Number.isNaN(z) || Number.isNaN(x) || Number.isNaN(y)) {
+          return new Response(null, { status: 400 });
+        }
+
+        const fileRefRaw = parts.join('/');
+        let fileRef = '';
+        try { fileRef = decodeURIComponent(fileRefRaw); } catch { fileRef = fileRefRaw; }
+
+        let fullPath = null;
+        if (fileRef && path.isAbsolute(fileRef) && fs.existsSync(fileRef) && fs.statSync(fileRef).isFile()) {
+          fullPath = fileRef;
+        } else if (fileRef && fs.existsSync(path.join(tilesDir(), fileRef)) && fs.statSync(path.join(tilesDir(), fileRef)).isFile()) {
+          fullPath = path.join(tilesDir(), fileRef);
+        } else if (activeMbtilesFilePath && fs.existsSync(activeMbtilesFilePath)) {
+          fullPath = activeMbtilesFilePath;
+        }
+
+        if (!fullPath || !fs.existsSync(fullPath)) {
+          console.error('[MBTiles Protocol] File non trovato:', fullPath || fileRef);
+          return new Response(null, { status: 404 });
         }
 
         const mdb = getMbtilesDb(fullPath);
         if (!mdb) {
           console.error('[MBTiles Protocol] Impossibile aprire SQLite per:', fullPath);
-          return new Response(`IMPOSSIBILE APRIRE SQLITE.\nFile: ${fullPath}`, { status: 200, headers: textHeaders });
-        }
-
-        if (Number.isNaN(z) || Number.isNaN(x) || Number.isNaN(y)) {
-          return new Response(`COORDINATE NON VALIDE.\nURL: ${request.url}`, { status: 200, headers: textHeaders });
+          return new Response(null, { status: 404 });
         }
 
         const tmsY = (Math.pow(2, z) - 1) - y;
@@ -1431,13 +1621,18 @@ if (!app.requestSingleInstanceLock()) {
           else if (row.tile_data[0] === 0x52 && row.tile_data[1] === 0x49) mime = 'image/webp';
 
           return new Response(row.tile_data, {
-            headers: { 'Content-Type': mime, 'Access-Control-Allow-Origin': '*' },
+            headers: {
+              'Content-Type': mime,
+              'Access-Control-Allow-Origin': '*',
+              'Cache-Control': 'no-cache'
+            },
           });
         }
 
-        return new Response(`TESSERA NON PRESENTE NEL DB.\nFile: ${fullPath}`, { status: 200, headers: textHeaders });
+        return new Response(null, { status: 404 });
       } catch (err) {
-        return new Response(`ERRORE ECCEZIONE MBTILES:\n${err.stack || err.message}`, { status: 200, headers: textHeaders });
+        console.error('[MBTiles Protocol] Errore:', err);
+        return new Response(null, { status: 500 });
       }
     });
 
@@ -1453,7 +1648,6 @@ if (!app.requestSingleInstanceLock()) {
     chiudiBonjour();
     closeDatabase();
     if (server) server.close();
-    for (const mdb of mbtilesCache.values()) { try { mdb.close(); } catch {} }
-    mbtilesCache.clear();
+    clearMbtilesCache();
   });
 }

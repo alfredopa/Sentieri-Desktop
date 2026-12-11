@@ -331,6 +331,42 @@ function createApi({ db, fotoDir, voceDir, makeThumb = async () => null }) {
         return bad(500, err.message);
       }
     },
+
+    // GET/POST delete-route.php?id=N
+    async deleteRoute(q) {
+      const id = intParam(q.id);
+      if (id === null) return bad(400, 'Parametro "id" mancante');
+
+      try {
+        const uuidRow = hasSentieriUuid ? db.prepare('SELECT uuid FROM Sentieri WHERE id = ?').get(id) : null;
+        const uuid = uuidRow ? uuidRow.uuid : null;
+
+        db.exec('BEGIN TRANSACTION');
+        try {
+          db.prepare('DELETE FROM Sentieri WHERE id = ?').run(id);
+          db.prepare('DELETE FROM Track WHERE Trackid = ?').run(id);
+          db.prepare('DELETE FROM PoiDB WHERE Trackid = ?').run(id);
+          db.prepare('DELETE FROM FotoPoi WHERE Trackid = ?').run(id);
+
+          if (uuid) {
+            if (hasTrackUuid) try { db.prepare('DELETE FROM Track WHERE trackUuid = ?').run(uuid); } catch {}
+            if (hasPoiTrackUuid) try { db.prepare('DELETE FROM PoiDB WHERE trackUuid = ?').run(uuid); } catch {}
+            if (hasFotoTrackUuid) try { db.prepare('DELETE FROM FotoPoi WHERE trackUuid = ?').run(uuid); } catch {}
+          }
+
+          db.exec('COMMIT');
+          console.log(`[API] Percorso id=${id} (uuid=${uuid}) eliminato con successo dal database.`);
+        } catch (errTx) {
+          try { db.exec('ROLLBACK'); } catch {}
+          throw errTx;
+        }
+
+        return { json: { ok: true, deletedId: id } };
+      } catch (err) {
+        console.error(`[API] Errore in deleteRoute?id=${q.id}:`, err);
+        return bad(500, `Impossibile eliminare il percorso: ${err.message}`);
+      }
+    },
   };
 }
 
